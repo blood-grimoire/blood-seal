@@ -1,0 +1,36 @@
+name: blood-seal
+version: 0.1.0
+status: cast
+purpose: Produce a structured verification receipt over evidence entries — a SHA-512Half hash chain a third party with the same entries can recompute and check — and verify a presented chain against presented entries.
+stance: jailed
+capabilities:
+  - std.sys.Stdio
+  - std.sys.Env (arguments only)
+declared_vs_enforced:
+  declared: std.sys.Stdio plus std.sys.Env for the argument read only — no environment variable is read, and the package declares no dependency of any kind
+  enforced: the Blood compiler's capability jail — no Fs or Net service is declared or provided, so the binary cannot read files or open a socket, and the spell holds no key material and contains no signing code path
+prohibited:
+  - network
+  - filesystem
+  - signing
+  - transaction_submission
+  - authentication_claims (a seal is a digest, not a signature — it proves the entries stand as they stood at sealing and does not authenticate who sealed them)
+deterministic: true
+inputs:
+  argv: the verb (seal or verify), then for seal the entries, and for verify the chain hex followed by the entries — each entry is label=hexhash, 1 to 64 entries per run
+outputs:
+  stdout: for seal, a SEAL version line and a SEAL chain line with the comma-joined labels in order, and for verify, one SEAL verdict line (intact or broken), and on a refusal, one SEAL_ERROR line
+  exit_code: 0 on a seal or an intact verdict, 1 on a broken verdict, 2 on a refusal
+limits:
+  entries_per_run: 64
+  hash_bytes_per_entry: 64 (4 to 128 hex characters, even length)
+  execution_ms: unbounded by the spell
+verification:
+  unit_tests: { required: true, result: "pass, 7 of 7" }
+  negative_tests: { required: true, result: "pass, 8 of 8 adversarial cases — reorder, drop, one-digit change, and duplicate each earn verdict=broken, and 65 entries, odd-length hex, a label with a space, and an empty entry list each earn the stated refusal at exit 2" }
+  property_tests: { required: true, result: "pass, the chain values of the Blood and Python implementations agree byte for byte on corpora of 1, 2, 3, 8, and 64 entries with fixed hashes" }
+  independent_implementation: { required: true, result: "pass, seal.py was written from the written spec alone and agrees with the Blood binary on every Level 1 corpus and every Level 2 case, and a Python-side verify of each Blood-sealed chain returns intact" }
+  independent_review: { required: true, result: pending }
+communion:
+  speaks_to: [COM-11 support]
+  gates_passed: none — the COM battery stands 0/12

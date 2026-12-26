@@ -1,0 +1,370 @@
+namespace blood_seal
+
+// Blood Seal — a structured verification receipt that a third party
+// can check, written in Blood, of the blood-grimoire house.
+//
+// A seal is a hash chain over evidence entries. Order matters. Any
+// changed, dropped, reordered, or added entry breaks the chain. A
+// third party with the same entries recomputes the same chain.
+//
+// A seal is a digest, not a signature. A seal proves the entries
+// stand as they stood at sealing. A seal does not authenticate who
+// sealed them. This spell never signs. This spell never submits.
+// This spell holds no key material of any kind.
+//
+// Stdio-only by construction: main declares no Fs, Env or Net
+// service beyond the argument read the host provides, so the
+// compiler proves this tool cannot read files or phone home. The
+// spell takes its entries from the command line and prints its
+// receipt to standard output. It opens no file and no socket.
+//
+// This spell needs no xrpl package surface. Its algorithm is its
+// own. The package declares no dependency at all, and that
+// independence is a fact worth printing: a receipt checker that
+// needs no ledger code at all.
+//
+// Protocol (command line):
+//   blood_seal seal <label=hexhash> [<label=hexhash> ...]
+//     -> "SEAL version=1 count=<n>"
+//     -> "SEAL chain=<64 hex> entries=<comma-joined labels in order>"
+//     exit 0
+//   blood_seal verify <chain-hex> <label=hexhash> [...]
+//     -> "SEAL verdict=intact"   exit 0
+//     -> "SEAL verdict=broken"   exit 1
+//
+// An evidence entry is a pair label=hexhash. The label is a bare
+// token: letters, digits, dash, and underscore. The hexhash is an
+// even-length hex string of 4 to 128 hex characters (2 to 64
+// bytes). A run takes 1 to 64 entries.
+//
+// Errors, all on standard output, all exit 2:
+//   SEAL_ERROR no_entries            zero entries given
+//   SEAL_ERROR too_many              more than 64 entries given
+//   SEAL_ERROR entry_shape entry=<n> entry n (counted from 1) is
+//                                    malformed
+//   SEAL_ERROR chain_shape           the chain hex given to verify
+//                                    is not 64 hex characters
+//   SEAL_ERROR usage                 no verb, or a verb this spell
+//                                    does not know
+//
+// The chain: the start value is SHA-512Half of the ASCII text
+// "SEAL" (32 bytes). For each entry in order, the chain becomes
+// SHA-512Half of the chain bytes, then the label bytes in UTF-8,
+// then the single byte 0x3D ("="), then the hash bytes decoded
+// from hex. SHA-512Half is the first 32 bytes of SHA-512. The
+// final chain renders as 64 lowercase hex characters.
+
+// ---------------------------------------------------------------------
+// Hex helpers.
+// ---------------------------------------------------------------------
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+/// The value of one hex digit byte, or -1 outside the hex digits.
+/// Both letter cases stand accepted.
+priv fn hex_val(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i64() }
+    -1
+}
+
+/// Decodes an even-length hex string into bytes. The caller checks
+/// the shape first. This helper returns an empty vector for an
+/// empty input.
+priv fn hex_decode(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        let hi = hex_val(text.byte(i))
+        let lo = hex_val(text.byte(i + 1))
+        out.push(((hi * 16) + lo).to_u8())
+        i = i + 2
+    }
+    out
+}
+
+/// True when every byte of the text is a hex digit.
+priv fn all_hex(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if hex_val(text.byte(i)) < 0 { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Renders bytes as lowercase hex.
+priv fn hex_encode(data: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        out.push(HEX_DIGITS.byte((b / 16).to_u64()))
+        out.push(HEX_DIGITS.byte((b % 16).to_u64()))
+        i = i + 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---------------------------------------------------------------------
+// Entries.
+// ---------------------------------------------------------------------
+
+/// The parts of one parsed evidence entry. A malformed entry
+/// carries ok = false and no usable parts.
+pub struct EntryParts {
+    pub label: str
+    pub hash: Vec<u8>
+    pub ok: bool
+}
+
+/// True when the label is a bare token: one or more of letters,
+/// digits, dash, and underscore, and nothing else.
+priv fn label_ok(label: str) -> bool {
+    if label.len() == 0 { return false }
+    let i: u64 = 0
+    while i < label.len() {
+        let b = label.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Parses one entry of the form label=hexhash. The pair must hold
+/// exactly one "=" byte. The label must pass the bare-token rule.
+/// The hex part must hold 4 to 128 hex characters, an even count.
+pub fn parse_entry(entry: str) -> EntryParts {
+    let bad = EntryParts { label: "", hash: [], ok: false }
+    let eq: u64 = entry.len()
+    let eq_count: u64 = 0
+    let i: u64 = 0
+    while i < entry.len() {
+        if entry.byte(i) == 61 {
+            eq = i
+            eq_count = eq_count + 1
+        }
+        i = i + 1
+    }
+    if eq_count != 1 { return bad }
+    let label = entry[0..eq]
+    let hexpart = entry[eq + 1..entry.len()]
+    if !label_ok(label) { return bad }
+    if hexpart.len() < 4 || hexpart.len() > 128 { return bad }
+    if hexpart.len() % 2 != 0 { return bad }
+    if !all_hex(hexpart) { return bad }
+    EntryParts { label: label.clone(), hash: hex_decode(hexpart), ok: true }
+}
+
+// ---------------------------------------------------------------------
+// The chain.
+// ---------------------------------------------------------------------
+
+/// SHA-512Half of the input: the first 32 bytes of SHA-512.
+priv fn sha512half(data: [u8]) -> [u8; 32] {
+    let digest: [u8; 64] = std.crypto.sha512(data)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = digest[i] }
+    out
+}
+
+/// Computes the chain over parsed entries, in order. The caller
+/// validates the entries first.
+pub fn compute_chain(parts: Vec<EntryParts>) -> [u8; 32] {
+    let chain: [u8; 32] = sha512half(std.bytes.of_str("SEAL"))
+    for p in parts {
+        let data: Vec<u8> = []
+        for i in 0..32 { data.push(chain[i]) }
+        let j: u64 = 0
+        while j < p.label.len() {
+            data.push(p.label.byte(j))
+            j = j + 1
+        }
+        data.push(61u8)
+        for b in p.hash { data.push(b) }
+        chain = sha512half(data)
+    }
+    chain
+}
+
+/// The chain over raw entry strings, rendered as 64 lowercase hex
+/// characters. The caller validates the entries first.
+priv fn chain_hex(entries: Vec<str>) -> str {
+    let parts: Vec<EntryParts> = []
+    for e in entries { parts.push(parse_entry(e)) }
+    hex_encode(compute_chain(parts))
+}
+
+// ---------------------------------------------------------------------
+// The dispatch. One function holds the whole protocol, so the unit
+// tests judge the same code the command line runs.
+// ---------------------------------------------------------------------
+
+/// Validates the entry strings in order. Returns the parsed parts
+/// and the 1-based index of the first malformed entry, or 0 when
+/// every entry stands well-formed.
+priv fn parse_all(entries: Vec<str>) -> (Vec<EntryParts>, u64) {
+    let parts: Vec<EntryParts> = []
+    let bad_at: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        let p = parse_entry(entries[i])
+        if !p.ok && bad_at == 0 { bad_at = i + 1 }
+        parts.push(p)
+        i = i + 1
+    }
+    (parts, bad_at)
+}
+
+pub fn dispatch(args: Vec<str>) -> (str, u8) {
+    if args.len() == 0 {
+        return ("SEAL_ERROR usage\n", 2)
+    }
+    let verb = args[0]
+    if verb == "seal" {
+        let entries = args.slice(1, args.len())
+        if entries.len() == 0 {
+            return ("SEAL_ERROR no_entries\n", 2)
+        }
+        if entries.len() > 64 {
+            return ("SEAL_ERROR too_many\n", 2)
+        }
+        let (parts, bad_at) = parse_all(entries)
+        if bad_at > 0 {
+            return ("SEAL_ERROR entry_shape entry=$bad_at\n", 2)
+        }
+        let chain = hex_encode(compute_chain(parts))
+        let labels = ""
+        let i: u64 = 0
+        while i < parts.len() {
+            if i > 0 { labels.push(",") }
+            labels.push(parts[i].label)
+            i = i + 1
+        }
+        let n = entries.len()
+        return ("SEAL version=1 count=$n\nSEAL chain=$chain entries=$labels\n", 0)
+    }
+    if verb == "verify" {
+        if args.len() < 2 {
+            return ("SEAL_ERROR chain_shape\n", 2)
+        }
+        let entries = args.slice(2, args.len())
+        if entries.len() == 0 {
+            return ("SEAL_ERROR no_entries\n", 2)
+        }
+        if entries.len() > 64 {
+            return ("SEAL_ERROR too_many\n", 2)
+        }
+        let given = args[1]
+        if given.len() != 64 || !all_hex(given) {
+            return ("SEAL_ERROR chain_shape\n", 2)
+        }
+        let (parts, bad_at) = parse_all(entries)
+        if bad_at > 0 {
+            return ("SEAL_ERROR entry_shape entry=$bad_at\n", 2)
+        }
+        let want = hex_decode(given)
+        let got = compute_chain(parts)
+        let same = true
+        let i: u64 = 0
+        while i < 32 {
+            if want[i] != got[i] { same = false }
+            i = i + 1
+        }
+        if same {
+            return ("SEAL verdict=intact\n", 0)
+        }
+        return ("SEAL verdict=broken\n", 1)
+    }
+    ("SEAL_ERROR usage\n", 2)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let (out, code) = dispatch(args)
+        std.sys.Stdio.write_out(out)?
+        code
+    }
+}
+
+test "the chain matches the written spec on pinned corpora" {
+    // The expected values come from the independent Python
+    // implementation of the same written spec (seal.py). The two
+    // transaction hashes are the blood-xrpl capstone hashes from
+    // the court's record.
+    assert chain_hex(["tx1=EBEB9BD78C3AD57A2B6A114AC1508637F3476A7F1FD027AC21FCD329E7594763"]) == "56277cdceba202b051975eadb100d66fc956ea88b845a0309dfb2fd00c01c510"
+    assert chain_hex(["tx1=EBEB9BD78C3AD57A2B6A114AC1508637F3476A7F1FD027AC21FCD329E7594763", "tx2=718C5F1309E210CFDE5A7D606657A9E8CCA8E34568E577039650DC2A1641D291"]) == "c41934294110caf963941527190ec82ac82fdd26c791ec5511cd65147029308e"
+    assert chain_hex(["a=abcd", "b-2=0123"]) == "142a45ec0ef31ded6e4a961ff265a1617fdf06c387cb32b031246c219b0f61c4"
+    assert chain_hex(["tx1=EBEB9BD78C3AD57A2B6A114AC1508637F3476A7F1FD027AC21FCD329E7594763", "tx2=718C5F1309E210CFDE5A7D606657A9E8CCA8E34568E577039650DC2A1641D291", "small=abcd"]) == "850d914f8f65587822a85a727ad37c734b926fc52cbece116bfb09ce7df09d55"
+}
+
+test "seal prints the two receipt lines" {
+    let (out, code) = dispatch(["seal", "tx1=EBEB9BD78C3AD57A2B6A114AC1508637F3476A7F1FD027AC21FCD329E7594763"])
+    assert code == 0
+    assert out == "SEAL version=1 count=1\nSEAL chain=56277cdceba202b051975eadb100d66fc956ea88b845a0309dfb2fd00c01c510 entries=tx1\n"
+}
+
+test "verify accepts its own chain and refuses a reordered one" {
+    let chain = "c41934294110caf963941527190ec82ac82fdd26c791ec5511cd65147029308e"
+    let (out, code) = dispatch(["verify", chain.clone(), "tx1=EBEB9BD78C3AD57A2B6A114AC1508637F3476A7F1FD027AC21FCD329E7594763", "tx2=718C5F1309E210CFDE5A7D606657A9E8CCA8E34568E577039650DC2A1641D291"])
+    assert code == 0
+    assert out == "SEAL verdict=intact\n"
+    let (out2, code2) = dispatch(["verify", chain.clone(), "tx2=718C5F1309E210CFDE5A7D606657A9E8CCA8E34568E577039650DC2A1641D291", "tx1=EBEB9BD78C3AD57A2B6A114AC1508637F3476A7F1FD027AC21FCD329E7594763"])
+    assert code2 == 1
+    assert out2 == "SEAL verdict=broken\n"
+    let (out3, code3) = dispatch(["verify", chain, "tx1=EBEB9BD78C3AD57A2B6A114AC1508637F3476A7F1FD027AC21FCD329E7594763", "tx1=EBEB9BD78C3AD57A2B6A114AC1508637F3476A7F1FD027AC21FCD329E7594763"])
+    assert code3 == 1
+    assert out3 == "SEAL verdict=broken\n"
+}
+
+test "count limits refuse at both ends" {
+    let (out, code) = dispatch(["seal"])
+    assert code == 2
+    assert out == "SEAL_ERROR no_entries\n"
+    let args: Vec<str> = []
+    args.push("seal")
+    let i: u64 = 0
+    while i < 65 {
+        args.push("a=abcd")
+        i = i + 1
+    }
+    let (out2, code2) = dispatch(args)
+    assert code2 == 2
+    assert out2 == "SEAL_ERROR too_many\n"
+}
+
+test "malformed entries name their position" {
+    let (out, code) = dispatch(["seal", "a=abc"])
+    assert code == 2
+    assert out == "SEAL_ERROR entry_shape entry=1\n"
+    let (out2, code2) = dispatch(["seal", "a=abcd", "bad label=abcd"])
+    assert code2 == 2
+    assert out2 == "SEAL_ERROR entry_shape entry=2\n"
+    let (out3, code3) = dispatch(["seal", "a=ab"])
+    assert code3 == 2
+    assert out3 == "SEAL_ERROR entry_shape entry=1\n"
+    let (out4, code4) = dispatch(["seal", "noequals"])
+    assert code4 == 2
+    assert out4 == "SEAL_ERROR entry_shape entry=1\n"
+}
+
+test "a malformed chain hex is a chain_shape error" {
+    let (out, code) = dispatch(["verify", "abcd", "a=abcd"])
+    assert code == 2
+    assert out == "SEAL_ERROR chain_shape\n"
+    let (out2, code2) = dispatch(["verify", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "a=abcd"])
+    assert code2 == 2
+    assert out2 == "SEAL_ERROR chain_shape\n"
+}
+
+test "an unknown verb is a usage error" {
+    let (out, code) = dispatch(["frobnicate", "a=abcd"])
+    assert code == 2
+    assert out == "SEAL_ERROR usage\n"
+    let (out2, code2) = dispatch([])
+    assert code2 == 2
+    assert out2 == "SEAL_ERROR usage\n"
+}
